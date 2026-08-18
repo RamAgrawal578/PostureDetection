@@ -20,10 +20,24 @@ export const LM = {
   RIGHT_ANKLE: 28,
 } as const;
 
+// Below this MediaPipe visibility score (0-1), a landmark's position is a
+// low-confidence guess rather than an observed point — typically because
+// it's out of frame (e.g. knees/ankles when a webcam only frames the torso
+// during desk work). Angles derived from such landmarks should not be
+// trusted for classification.
+const VISIBILITY_THRESHOLD = 0.5;
+
 const toDeg = (rad: number) => (rad * 180) / Math.PI;
 
 function mid(a: Point3D, b: Point3D): Point3D {
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 };
+}
+
+/** True if a landmark's position should be trusted. Landmarks without a
+ * visibility score (older data, or a poseLandmarker.ts that doesn't pass
+ * it through yet) are treated as visible so existing behavior is preserved. */
+function isVisible(p: Point3D): boolean {
+  return p.visibility == null || p.visibility >= VISIBILITY_THRESHOLD;
 }
 
 /** Angle (deg) of vector p1->p2 measured away from the vertical axis. 0 = perfectly vertical. */
@@ -56,6 +70,7 @@ export interface AngleContext {
   postureState: PostureState;
   midShoulder: Point3D;
   midHip: Point3D;
+  legsVisible: boolean;
 }
 
 /**
@@ -120,6 +135,14 @@ export function computeAngles(landmarks: Point3D[]): AngleContext {
   const leftElbowAngle = angleAt(lSh, lEl, lWr);
   const rightElbowAngle = angleAt(rSh, rEl, rWr);
 
+  // Only trust knee-based sitting/standing detection when the legs are
+  // actually in frame with reasonable confidence. Desk-webcam setups very
+  // commonly only see the torso, in which case MediaPipe still returns a
+  // low-confidence guess for knee/ankle position (often nearly straight),
+  // which previously caused seated users to be misclassified as standing.
+  const legsVisible =
+    isVisible(lKnee) && isVisible(rKnee) && isVisible(lAnkle) && isVisible(rAnkle);
+
   const angles: JointAngles = {
     neck_angle: round1(neckAngle),
     head_tilt: round1(headTilt),
@@ -128,16 +151,16 @@ export function computeAngles(landmarks: Point3D[]): AngleContext {
     spine_angle: round1(spineAngle),
     hip_alignment: round1(hipAlignment),
     hip_symmetry: round1(hipSymmetry),
-    left_knee_angle: round1(leftKneeAngle),
-    right_knee_angle: round1(rightKneeAngle),
+    left_knee_angle: legsVisible ? round1(leftKneeAngle) : null,
+    right_knee_angle: legsVisible ? round1(rightKneeAngle) : null,
     left_elbow_angle: round1(leftElbowAngle),
     right_elbow_angle: round1(rightElbowAngle),
     back_inclination: round1(backInclination),
   };
 
-  const postureState = classifyPostureState(angles, lWr, rWr, lSh, rSh);
+  const postureState = classifyPostureState(angles, lWr, rWr, lSh, rSh, legsVisible);
 
-  return { angles, postureState, midShoulder, midHip };
+  return { angles, postureState, midShoulder, midHip, legsVisible };
 }
 
 function round1(v: number): number {
@@ -147,13 +170,25 @@ function round1(v: number): number {
 function classifyPostureState(
   angles: JointAngles,
   lWr: Point3D, rWr: Point3D, lSh: Point3D, rSh: Point3D,
+  legsVisible: boolean,
 ): PostureState {
-  const avgKnee = ((angles.left_knee_angle ?? 180) + (angles.right_knee_angle ?? 180)) / 2;
+  const leftHandRaised = lWr.y < lSh.y;
+  const rightHandRaised = rWr.y < rSh.y;
 
   if (Math.abs(angles.spine_angle) > 45) return 'forward_bend';
-  if (lWr.y < lSh.y && rWr.y < rSh.y) return 'hands_raised';
-  if (avgKnee < 120) return 'squatting';
+  if (leftHandRaised || rightHandRaised) return 'hands_raised';
+
+  if (legsVisible) {
+    const avgKnee = ((angles.left_knee_angle ?? 180) + (angles.right_knee_angle ?? 180)) / 2;
+    if (avgKnee < 120) return 'squatting';
+    if (Math.abs(angles.shoulder_alignment) > 18 && Math.abs(angles.hip_alignment) > 10) return 'side_lean';
+    if (avgKnee < 160) return 'sitting';
+    return 'standing';
+  }
+
+  // Legs out of frame — the overwhelmingly common case for a desk-mounted
+  // webcam. Fall back to torso-only signals instead of guessing from an
+  // unreliable knee angle.
   if (Math.abs(angles.shoulder_alignment) > 18 && Math.abs(angles.hip_alignment) > 10) return 'side_lean';
-  if (avgKnee < 160) return 'sitting';
-  return 'standing';
+  return 'sitting';
 }
